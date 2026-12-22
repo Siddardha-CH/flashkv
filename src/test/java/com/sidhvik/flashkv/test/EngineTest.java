@@ -21,6 +21,9 @@ public final class EngineTest {
         flushedDataSurvivesReopen();
         deleteShadowsOlderSSTable();
         compactionShrinksTablesAndKeepsData();
+        compactingSingleTableDropsTombstones();
+        compactionKeepsNoEmptyTable();
+        compactingCleanSingleTableLeavesItAlone();
         scanMergesAllLayers();
         directoryLockRejectsSecondEngine();
         getRejectsNullKey();
@@ -149,6 +152,90 @@ public final class EngineTest {
         } finally {
             deleteRecursively(dir);
         }
+    }
+
+    private static void compactingSingleTableDropsTombstones() throws IOException {
+        Path dir = tempDir();
+        try (LSMEngine engine = LSMEngine.open(dir)) {
+            engine.put("k", "v".getBytes(StandardCharsets.UTF_8));
+            engine.put("kept", "v".getBytes(StandardCharsets.UTF_8));
+            engine.delete("k");
+            engine.flush();
+            engine.compact();
+            assertEquals(List.of("kept"), tableKeys(dir), "single-table compaction drops the tombstone");
+            assertNull(engine.get("k"), "deleted key stays deleted");
+            assertArrayEquals("v".getBytes(StandardCharsets.UTF_8), engine.get("kept"), "live key kept");
+        } finally {
+            deleteRecursively(dir);
+        }
+    }
+
+    private static void compactionKeepsNoEmptyTable() throws IOException {
+        Path dir = tempDir();
+        try {
+            try (LSMEngine engine = LSMEngine.open(dir)) {
+                engine.put("a", "1".getBytes(StandardCharsets.UTF_8));
+                engine.flush();
+                engine.delete("a");
+                engine.flush();
+                engine.compact();
+                assertEquals(0L, tableCount(dir), "no table left when every key is deleted");
+                assertNull(engine.get("a"), "deleted key stays deleted");
+                assertTrue(engine.stats().contains("sstables: 0 (0 entries)"), "stats show no tables");
+
+                engine.put("k", "v".getBytes(StandardCharsets.UTF_8));
+                engine.delete("k");
+                engine.flush();
+                engine.compact();
+                assertEquals(0L, tableCount(dir), "single table of tombstones leaves nothing");
+            }
+            try (LSMEngine reopened = LSMEngine.open(dir)) {
+                assertNull(reopened.get("a"), "still deleted after reopen");
+                reopened.put("b", "2".getBytes(StandardCharsets.UTF_8));
+                reopened.flush();
+                assertArrayEquals("2".getBytes(StandardCharsets.UTF_8), reopened.get("b"), "store usable after empty compaction");
+            }
+        } finally {
+            deleteRecursively(dir);
+        }
+    }
+
+    private static void compactingCleanSingleTableLeavesItAlone() throws IOException {
+        Path dir = tempDir();
+        try (LSMEngine engine = LSMEngine.open(dir)) {
+            engine.put("a", "1".getBytes(StandardCharsets.UTF_8));
+            engine.flush();
+            List<Path> before = tableFiles(dir);
+            engine.compact();
+            assertEquals(before, tableFiles(dir), "a table with nothing to clean is not rewritten");
+            assertArrayEquals("1".getBytes(StandardCharsets.UTF_8), engine.get("a"), "data intact");
+        } finally {
+            deleteRecursively(dir);
+        }
+    }
+
+    private static List<Path> tableFiles(Path dir) throws IOException {
+        try (Stream<Path> files = Files.list(dir)) {
+            return files.filter(p -> p.getFileName().toString().startsWith("sstable-")).sorted().toList();
+        }
+    }
+
+    private static long tableCount(Path dir) throws IOException {
+        return tableFiles(dir).size();
+    }
+
+    private static List<String> tableKeys(Path dir) throws IOException {
+        List<Path> files = tableFiles(dir);
+        assertEquals(1, files.size(), "exactly one table");
+        List<String> keys = new java.util.ArrayList<>();
+        try (com.sidhvik.flashkv.sstable.SSTableReader reader =
+                     com.sidhvik.flashkv.sstable.SSTableReader.open(files.get(0), 0);
+             com.sidhvik.flashkv.sstable.SSTableReader.DataIterator entries = reader.iterator()) {
+            while (entries.hasNext()) {
+                keys.add(entries.next().key());
+            }
+        }
+        return keys;
     }
 
     private static void scanMergesAllLayers() throws IOException {
