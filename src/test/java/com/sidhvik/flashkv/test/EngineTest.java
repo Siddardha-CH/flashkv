@@ -29,6 +29,8 @@ public final class EngineTest {
         getRejectsNullKey();
         deleteRejectsNullKey();
         scanRejectsNullBounds();
+        crashDuringCompactionCleanupKeepsDeletedKeysDeleted();
+        crashWhileRemovingAnEmptyCompactionKeepsEverythingDeleted();
     }
 
     private static void directoryLockRejectsSecondEngine() throws IOException {
@@ -236,6 +238,65 @@ public final class EngineTest {
             }
         }
         return keys;
+    }
+
+    /**
+     * The example from #15: table 1 holds k, table 2 its tombstone. The cleanup deletes two
+     * files; a crash before the first, between the two, or after both must not bring k back.
+     */
+    private static void crashDuringCompactionCleanupKeepsDeletedKeysDeleted() throws IOException {
+        for (int deletes = 0; deletes <= 2; deletes++) {
+            Path dir = tempDir();
+            try {
+                LSMEngine engine = LSMEngine.open(dir);
+                engine.put("k", "v".getBytes(StandardCharsets.UTF_8));
+                engine.flush();
+                engine.delete("k");
+                engine.put("other", "x".getBytes(StandardCharsets.UTF_8));
+                engine.flush();
+                engine.compactAndCrash(deletes);
+                assertEquals(3L - deletes, tableCount(dir), "tables left after " + deletes + " deletes");
+
+                try (LSMEngine reopened = LSMEngine.open(dir)) {
+                    assertNull(reopened.get("k"), "k stays deleted after " + deletes + " deletes");
+                    List<Entry> all = reopened.scan("a", "z");
+                    assertEquals(1, all.size(), "scan sees one key after " + deletes + " deletes");
+                    assertEquals("other", all.get(0).key(), "scan keeps the live key after " + deletes + " deletes");
+                }
+            } finally {
+                deleteRecursively(dir);
+            }
+        }
+    }
+
+    /**
+     * Every key is deleted, so the merged table is empty and is removed last in the same
+     * loop (#29). Four crash points: before any delete, after one, after both old tables,
+     * and after the empty table too.
+     */
+    private static void crashWhileRemovingAnEmptyCompactionKeepsEverythingDeleted() throws IOException {
+        for (int deletes = 0; deletes <= 3; deletes++) {
+            Path dir = tempDir();
+            try {
+                LSMEngine engine = LSMEngine.open(dir);
+                engine.put("a", "1".getBytes(StandardCharsets.UTF_8));
+                engine.put("b", "2".getBytes(StandardCharsets.UTF_8));
+                engine.flush();
+                engine.delete("a");
+                engine.delete("b");
+                engine.flush();
+                engine.compactAndCrash(deletes);
+                assertEquals(3L - deletes, tableCount(dir), "tables left after " + deletes + " deletes");
+
+                try (LSMEngine reopened = LSMEngine.open(dir)) {
+                    assertNull(reopened.get("a"), "a stays deleted after " + deletes + " deletes");
+                    assertNull(reopened.get("b"), "b stays deleted after " + deletes + " deletes");
+                    assertEquals(0, reopened.scan("a", "z").size(), "scan is empty after " + deletes + " deletes");
+                }
+            } finally {
+                deleteRecursively(dir);
+            }
+        }
     }
 
     private static void scanMergesAllLayers() throws IOException {
