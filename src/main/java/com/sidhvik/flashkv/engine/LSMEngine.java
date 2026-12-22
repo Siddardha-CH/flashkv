@@ -182,7 +182,7 @@ public final class LSMEngine implements KVStore {
     /** Force a full compaction regardless of table count. */
     public synchronized void compact() throws IOException {
         requireOpen();
-        if (sstables.size() > 1) {
+        if (sstables.size() > 1 || (sstables.size() == 1 && hasTombstone(sstables.get(0)))) {
             compactAll();
         }
     }
@@ -312,12 +312,32 @@ public final class LSMEngine implements KVStore {
         SSTableReader compacted = SSTableReader.open(outputFile, sequence);
         List<SSTableReader> old = new ArrayList<>(sstables);
         sstables.clear();
-        sstables.add(compacted);
+        if (compacted.entryCount() > 0) {
+            sstables.add(compacted);
+        } else {
+            // Every key was deleted: an empty table would only cost a file and a lookup.
+            old.add(compacted);
+        }
         // Close before delete — Windows refuses to delete open files.
         for (SSTableReader table : old) {
             table.close();
             Files.deleteIfExists(table.path());
         }
+    }
+
+    /**
+     * Reads the table once without writing anything, so compact() only
+     * rewrites a single table when there is a tombstone to drop.
+     */
+    private static boolean hasTombstone(SSTableReader table) throws IOException {
+        try (SSTableReader.DataIterator entries = table.iterator()) {
+            while (entries.hasNext()) {
+                if (entries.next().isTombstone()) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     private Path sstablePath(long sequence) {
