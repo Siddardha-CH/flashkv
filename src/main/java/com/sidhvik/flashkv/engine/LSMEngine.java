@@ -182,8 +182,8 @@ public final class LSMEngine implements KVStore {
     /** Force a full compaction regardless of table count. */
     public synchronized void compact() throws IOException {
         requireOpen();
-        if (sstables.size() > 1 || (sstables.size() == 1 && hasTombstone(sstables.get(0)))) {
-            compactAll();
+        if (needsCompaction()) {
+            compactAll(Integer.MAX_VALUE);
         }
     }
 
@@ -209,6 +209,21 @@ public final class LSMEngine implements KVStore {
         }
         releaseDirectoryLock();
         closed = true;
+    }
+
+    /**
+     * Test hook that simulates a process crash during compaction cleanup: runs the same
+     * compaction as {@link #compact()}, deletes only the first {@code deletesBeforeCrash}
+     * old table files, then releases all handles like {@link #closeAbruptly()}. A store
+     * opened from the directory afterwards sees exactly what a real crash at that point
+     * would leave behind. Only for tests.
+     */
+    public synchronized void compactAndCrash(int deletesBeforeCrash) throws IOException {
+        requireOpen();
+        if (needsCompaction()) {
+            compactAll(deletesBeforeCrash);
+        }
+        closeAbruptly();
     }
 
     /**
@@ -300,17 +315,29 @@ public final class LSMEngine implements KVStore {
         // The flushed SSTable is fsynced, so the WAL covering it can go.
         wal.rotate();
         if (sstables.size() >= config.compactionThreshold) {
-            compactAll();
+            compactAll(Integer.MAX_VALUE);
         }
     }
 
-    private void compactAll() throws IOException {
+    private boolean needsCompaction() throws IOException {
+        return sstables.size() > 1 || (sstables.size() == 1 && hasTombstone(sstables.get(0)));
+    }
+
+    /**
+     * Merges every table into one. The old tables are deleted oldest first, so a crash
+     * part-way through leaves only the newest of them: a table that still holds an old
+     * value always comes with every newer table, including the one whose tombstone hides
+     * that value. {@code maxDeletes} below the number of files stops the cleanup there,
+     * for {@link #compactAndCrash(int)}.
+     */
+    private void compactAll(int maxDeletes) throws IOException {
         long sequence = nextSequence++;
         Path outputFile = sstablePath(sequence);
         Compactor.compact(sstables, outputFile);
 
         SSTableReader compacted = SSTableReader.open(outputFile, sequence);
         List<SSTableReader> old = new ArrayList<>(sstables);
+        old.sort(Comparator.comparingLong(SSTableReader::sequence));
         sstables.clear();
         if (compacted.entryCount() > 0) {
             sstables.add(compacted);
@@ -321,6 +348,12 @@ public final class LSMEngine implements KVStore {
         // Close before delete — Windows refuses to delete open files.
         for (SSTableReader table : old) {
             table.close();
+        }
+        int deleted = 0;
+        for (SSTableReader table : old) {
+            if (deleted++ == maxDeletes) {
+                return;
+            }
             Files.deleteIfExists(table.path());
         }
     }
