@@ -87,8 +87,14 @@ public final class SSTableReader implements Closeable {
 
             return new SSTableReader(path, sequence, file, indexOffset, entryCount,
                     indexKeys, indexOffsets, bloom);
-        } catch (IOException e) {
-            file.close();
+        } catch (Throwable e) {
+            // A damaged table can also fail with, say, a negative array size, or ask
+            // for an array so big that it runs out of memory.
+            try {
+                file.close();
+            } catch (IOException closeFailure) {
+                e.addSuppressed(closeFailure);
+            }
             throw e;
         }
     }
