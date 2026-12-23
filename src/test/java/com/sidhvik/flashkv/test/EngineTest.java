@@ -9,6 +9,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Locale;
 import java.util.stream.Stream;
 
 import static com.sidhvik.flashkv.test.Asserts.*;
@@ -31,6 +32,10 @@ public final class EngineTest {
         scanRejectsNullBounds();
         crashDuringCompactionCleanupKeepsDeletedKeysDeleted();
         crashWhileRemovingAnEmptyCompactionKeepsEverythingDeleted();
+        strayFileWithATableLikeNameIsIgnored();
+        failedOpenReleasesTheLockAndEveryTable();
+        failedOpenAfterTheTablesLoadReleasesEverything();
+        tablesNamedInTheComputersDigitsStillLoad();
     }
 
     private static void directoryLockRejectsSecondEngine() throws IOException {
@@ -297,6 +302,135 @@ public final class EngineTest {
                 deleteRecursively(dir);
             }
         }
+    }
+
+    private static void strayFileWithATableLikeNameIsIgnored() throws IOException {
+        Path dir = tempDir();
+        try {
+            try (LSMEngine engine = LSMEngine.open(dir)) {
+                engine.put("k", "v".getBytes(StandardCharsets.UTF_8));
+                engine.flush();
+            }
+            Path stray = dir.resolve("sstable-copy.db");
+            Files.write(stray, new byte[1]);
+
+            try (LSMEngine reopened = LSMEngine.open(dir)) {
+                assertArrayEquals("v".getBytes(StandardCharsets.UTF_8), reopened.get("k"), "data still readable");
+                assertTrue(reopened.stats().contains("sstables: 1 "), "the stray file is not a table");
+            }
+            assertTrue(Files.exists(stray), "the stray file is left alone");
+        } finally {
+            deleteRecursively(dir);
+        }
+    }
+
+    /**
+     * One good table, then two damaged ones: one fails with an IOException (bad magic),
+     * the other with a RuntimeException (a negative index size). Whichever the directory
+     * lists first, open must fail, release the lock and close every table it opened.
+     */
+    private static void failedOpenReleasesTheLockAndEveryTable() throws IOException {
+        for (String damage : List.of("bad magic", "negative index size")) {
+            Path dir = tempDir();
+            try {
+                try (LSMEngine engine = LSMEngine.open(dir)) {
+                    engine.put("k", "v".getBytes(StandardCharsets.UTF_8));
+                    engine.flush();
+                }
+                List<Path> good = tableFiles(dir);
+                Path damaged = dir.resolve("sstable-0000000000000099.db");
+                Files.write(damaged, damagedTable(damage.equals("bad magic")));
+
+                boolean failed = false;
+                try (LSMEngine ignored = LSMEngine.open(dir)) {
+                    // must not get here
+                } catch (IOException | RuntimeException expected) {
+                    failed = true;
+                }
+                assertTrue(failed, "open fails on a table with " + damage);
+
+                // Every reader was closed: on Windows an open file cannot be deleted.
+                Path moved = dir.resolve("moved.bin");
+                Files.move(good.get(0), moved);
+                Files.move(moved, good.get(0));
+                Files.delete(damaged);
+                // The lock was released, so the same process can open the store again.
+                try (LSMEngine reopened = LSMEngine.open(dir)) {
+                    assertArrayEquals("v".getBytes(StandardCharsets.UTF_8), reopened.get("k"),
+                            "store opens after a failed open with " + damage);
+                }
+            } finally {
+                deleteRecursively(dir);
+            }
+        }
+    }
+
+    private static void failedOpenAfterTheTablesLoadReleasesEverything() throws IOException {
+        Path dir = tempDir();
+        try {
+            try (LSMEngine engine = LSMEngine.open(dir)) {
+                engine.put("k", "v".getBytes(StandardCharsets.UTF_8));
+                engine.flush();
+            }
+            List<Path> good = tableFiles(dir);
+            Path wal = dir.resolve("wal.log");
+            Files.deleteIfExists(wal);
+            Files.createDirectory(wal);
+
+            boolean failed = false;
+            try (LSMEngine ignored = LSMEngine.open(dir)) {
+                // must not get here
+            } catch (IOException | RuntimeException expected) {
+                failed = true;
+            }
+            assertTrue(failed, "open fails when wal.log is a folder");
+
+            Path moved = dir.resolve("moved.bin");
+            Files.move(good.get(0), moved);
+            Files.move(moved, good.get(0));
+            Files.delete(wal);
+            try (LSMEngine reopened = LSMEngine.open(dir)) {
+                assertArrayEquals("v".getBytes(StandardCharsets.UTF_8), reopened.get("k"),
+                        "store opens after the WAL failed to open");
+            }
+        } finally {
+            deleteRecursively(dir);
+        }
+    }
+
+    private static void tablesNamedInTheComputersDigitsStillLoad() throws IOException {
+        Locale before = Locale.getDefault();
+        Path dir = tempDir();
+        try {
+            Locale.setDefault(Locale.forLanguageTag("mr-IN"));
+            try (LSMEngine engine = LSMEngine.open(dir)) {
+                engine.put("k", "v".getBytes(StandardCharsets.UTF_8));
+                engine.flush();
+            }
+            String name = tableFiles(dir).get(0).getFileName().toString();
+            assertTrue(!name.matches("sstable-[0-9]+\\.db"),
+                    "the table name uses Marathi digits: " + name);
+            try (LSMEngine reopened = LSMEngine.open(dir)) {
+                assertArrayEquals("v".getBytes(StandardCharsets.UTF_8), reopened.get("k"),
+                        "a table named in Marathi digits is read back");
+            }
+        } finally {
+            Locale.setDefault(before);
+            deleteRecursively(dir);
+        }
+    }
+
+    /** A table footer pointing at an index that fails to read. */
+    private static byte[] damagedTable(boolean badMagic) throws IOException {
+        java.io.ByteArrayOutputStream bytes = new java.io.ByteArrayOutputStream();
+        java.io.DataOutputStream out = new java.io.DataOutputStream(bytes);
+        out.writeInt(-1);           // index size
+        out.writeLong(0);           // index offset
+        out.writeLong(4);           // bloom offset
+        out.writeInt(0);            // entry count
+        out.writeInt(badMagic ? 0 : com.sidhvik.flashkv.sstable.SSTableWriter.MAGIC);
+        out.flush();
+        return bytes.toByteArray();
     }
 
     private static void scanMergesAllLayers() throws IOException {
