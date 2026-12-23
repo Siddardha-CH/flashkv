@@ -83,8 +83,8 @@ public final class LSMEngine implements KVStore {
         try {
             engine.loadSSTables();
             engine.recoverFromWal();
-        } catch (IOException e) {
-            engine.releaseDirectoryLock();
+        } catch (Throwable e) {
+            engine.closeAfterFailedOpen(e);
             throw e;
         }
         return engine;
@@ -182,8 +182,8 @@ public final class LSMEngine implements KVStore {
     /** Force a full compaction regardless of table count. */
     public synchronized void compact() throws IOException {
         requireOpen();
-        if (sstables.size() > 1 || (sstables.size() == 1 && hasTombstone(sstables.get(0)))) {
-            compactAll();
+        if (needsCompaction()) {
+            compactAll(Integer.MAX_VALUE);
         }
     }
 
@@ -209,6 +209,21 @@ public final class LSMEngine implements KVStore {
         }
         releaseDirectoryLock();
         closed = true;
+    }
+
+    /**
+     * Test hook that simulates a process crash during compaction cleanup: runs the same
+     * compaction as {@link #compact()}, deletes only the first {@code deletesBeforeCrash}
+     * old table files, then releases all handles like {@link #closeAbruptly()}. A store
+     * opened from the directory afterwards sees exactly what a real crash at that point
+     * would leave behind. Only for tests.
+     */
+    public synchronized void compactAndCrash(int deletesBeforeCrash) throws IOException {
+        requireOpen();
+        if (needsCompaction()) {
+            compactAll(deletesBeforeCrash);
+        }
+        closeAbruptly();
     }
 
     /**
@@ -264,16 +279,40 @@ public final class LSMEngine implements KVStore {
         try (DirectoryStream<Path> stream = Files.newDirectoryStream(dir, SSTABLE_PREFIX + "*" + SSTABLE_SUFFIX)) {
             stream.forEach(files::add);
         }
-        List<SSTableReader> readers = new ArrayList<>();
         for (Path file : files) {
             String name = file.getFileName().toString();
-            long sequence = Long.parseLong(
-                    name.substring(SSTABLE_PREFIX.length(), name.length() - SSTABLE_SUFFIX.length()));
-            readers.add(SSTableReader.open(file, sequence));
+            String digits = name.substring(SSTABLE_PREFIX.length(), name.length() - SSTABLE_SUFFIX.length());
+            // The engine writes a number here, in the digits of the computer's language,
+            // so a name such as sstable-copy.db cannot be one of its tables. Leave it
+            // alone rather than refuse to open.
+            long sequence;
+            try {
+                sequence = Long.parseLong(digits);
+            } catch (NumberFormatException notATable) {
+                continue;
+            }
+            // Added straight away, so a damaged table later on cannot leave this one open.
+            sstables.add(SSTableReader.open(file, sequence));
             nextSequence = Math.max(nextSequence, sequence + 1);
         }
-        readers.sort(Comparator.comparingLong(SSTableReader::sequence).reversed());
-        sstables.addAll(readers);
+        sstables.sort(Comparator.comparingLong(SSTableReader::sequence).reversed());
+    }
+
+    /** Closes whatever a failed open managed to open, then releases the lock. */
+    private void closeAfterFailedOpen(Throwable cause) {
+        for (SSTableReader table : sstables) {
+            try {
+                table.close();
+            } catch (Throwable e) {
+                cause.addSuppressed(e);
+            }
+        }
+        sstables.clear();
+        try {
+            releaseDirectoryLock();
+        } catch (Throwable e) {
+            cause.addSuppressed(e);
+        }
     }
 
     private void recoverFromWal() throws IOException {
@@ -300,17 +339,29 @@ public final class LSMEngine implements KVStore {
         // The flushed SSTable is fsynced, so the WAL covering it can go.
         wal.rotate();
         if (sstables.size() >= config.compactionThreshold) {
-            compactAll();
+            compactAll(Integer.MAX_VALUE);
         }
     }
 
-    private void compactAll() throws IOException {
+    private boolean needsCompaction() throws IOException {
+        return sstables.size() > 1 || (sstables.size() == 1 && hasTombstone(sstables.get(0)));
+    }
+
+    /**
+     * Merges every table into one. The old tables are deleted oldest first, so a crash
+     * part-way through leaves only the newest of them: a table that still holds an old
+     * value always comes with every newer table, including the one whose tombstone hides
+     * that value. {@code maxDeletes} below the number of files stops the cleanup there,
+     * for {@link #compactAndCrash(int)}.
+     */
+    private void compactAll(int maxDeletes) throws IOException {
         long sequence = nextSequence++;
         Path outputFile = sstablePath(sequence);
         Compactor.compact(sstables, outputFile);
 
         SSTableReader compacted = SSTableReader.open(outputFile, sequence);
         List<SSTableReader> old = new ArrayList<>(sstables);
+        old.sort(Comparator.comparingLong(SSTableReader::sequence));
         sstables.clear();
         if (compacted.entryCount() > 0) {
             sstables.add(compacted);
@@ -321,6 +372,12 @@ public final class LSMEngine implements KVStore {
         // Close before delete — Windows refuses to delete open files.
         for (SSTableReader table : old) {
             table.close();
+        }
+        int deleted = 0;
+        for (SSTableReader table : old) {
+            if (deleted++ == maxDeletes) {
+                return;
+            }
             Files.deleteIfExists(table.path());
         }
     }
