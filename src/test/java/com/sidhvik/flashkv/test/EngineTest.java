@@ -2,12 +2,14 @@ package com.sidhvik.flashkv.test;
 
 import com.sidhvik.flashkv.core.Entry;
 import com.sidhvik.flashkv.engine.LSMEngine;
+import com.sidhvik.flashkv.sstable.SSTableWriter;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Comparator;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
 import java.util.stream.Stream;
@@ -41,6 +43,10 @@ public final class EngineTest {
         failedOpenReleasesTheLockAndEveryTable();
         failedOpenAfterTheTablesLoadReleasesEverything();
         tablesNamedInTheComputersDigitsStillLoad();
+        tableLeftHalfWrittenByACrashIsRemovedOnOpen();
+        flushAndCompactionLeaveNoTemporaryFile();
+        failedTableWriteLeavesNoFile();
+        damagedTableWithItsFinalNameStillFails();
     }
 
     private static void directoryLockRejectsSecondEngine() throws IOException {
@@ -517,6 +523,103 @@ public final class EngineTest {
         } finally {
             Locale.setDefault(before);
             deleteRecursively(dir);
+        }
+    }
+
+    private static void tableLeftHalfWrittenByACrashIsRemovedOnOpen() throws IOException {
+        Path dir = tempDir();
+        try {
+            LSMEngine engine = LSMEngine.open(dir);
+            engine.put("k", "v".getBytes(StandardCharsets.UTF_8));
+            engine.closeAbruptly();
+            // A crash in the middle of a flush: the table was never renamed.
+            Path leftover = dir.resolve("sstable-0000000000000001.db.tmp");
+            Files.write(leftover, new byte[100]);
+
+            try (LSMEngine reopened = LSMEngine.open(dir)) {
+                assertArrayEquals("v".getBytes(StandardCharsets.UTF_8), reopened.get("k"),
+                        "the WAL still holds the record");
+            }
+            assertTrue(!Files.exists(leftover), "the half-written table is removed on open");
+        } finally {
+            deleteRecursively(dir);
+        }
+    }
+
+    private static void flushAndCompactionLeaveNoTemporaryFile() throws IOException {
+        Path dir = tempDir();
+        try (LSMEngine engine = LSMEngine.open(dir)) {
+            for (int i = 0; i < 3; i++) {
+                engine.put(key(i), value(i));
+                engine.flush();
+            }
+            assertEquals(0L, temporaryFileCount(dir), "flush leaves no temporary file");
+            engine.compact();
+            assertEquals(0L, temporaryFileCount(dir), "compaction leaves no temporary file");
+            assertArrayEquals(value(2), engine.get(key(2)), "data intact after compaction");
+        } finally {
+            deleteRecursively(dir);
+        }
+    }
+
+    private static void failedTableWriteLeavesNoFile() throws IOException {
+        Path dir = tempDir();
+        try {
+            Path table = dir.resolve("sstable-0000000000000001.db");
+            Iterator<Entry> failing = new Iterator<>() {
+                private int given = 0;
+
+                @Override
+                public boolean hasNext() {
+                    return true;
+                }
+
+                @Override
+                public Entry next() {
+                    if (given == 3) {
+                        throw new IllegalStateException("source failed");
+                    }
+                    given++;
+                    return new Entry(key(given), value(given));
+                }
+            };
+            boolean failed = false;
+            try {
+                SSTableWriter.write(table, failing, 10);
+            } catch (IllegalStateException expected) {
+                failed = true;
+            }
+            assertTrue(failed, "the write fails");
+            assertTrue(!Files.exists(table), "no half-written table under the final name");
+            assertEquals(0L, temporaryFileCount(dir), "the temporary file is deleted");
+        } finally {
+            deleteRecursively(dir);
+        }
+    }
+
+    private static void damagedTableWithItsFinalNameStillFails() throws IOException {
+        Path dir = tempDir();
+        try {
+            try (LSMEngine engine = LSMEngine.open(dir)) {
+                engine.put("k", "v".getBytes(StandardCharsets.UTF_8));
+            }
+            Files.write(dir.resolve("sstable-0000000000000099.db"), new byte[100]);
+            String message = null;
+            try (LSMEngine ignored = LSMEngine.open(dir)) {
+                // must not get here
+            } catch (IOException expected) {
+                message = expected.getMessage();
+            }
+            assertTrue(message != null && message.contains("magic"),
+                    "a damaged table still gives an error: " + message);
+        } finally {
+            deleteRecursively(dir);
+        }
+    }
+
+    private static long temporaryFileCount(Path dir) throws IOException {
+        try (Stream<Path> files = Files.list(dir)) {
+            return files.filter(p -> p.getFileName().toString().endsWith(SSTableWriter.TEMP_SUFFIX)).count();
         }
     }
 
