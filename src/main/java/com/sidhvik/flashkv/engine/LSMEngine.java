@@ -83,8 +83,8 @@ public final class LSMEngine implements KVStore {
         try {
             engine.loadSSTables();
             engine.recoverFromWal();
-        } catch (IOException e) {
-            engine.releaseDirectoryLock();
+        } catch (Throwable e) {
+            engine.closeAfterFailedOpen(e);
             throw e;
         }
         return engine;
@@ -279,16 +279,40 @@ public final class LSMEngine implements KVStore {
         try (DirectoryStream<Path> stream = Files.newDirectoryStream(dir, SSTABLE_PREFIX + "*" + SSTABLE_SUFFIX)) {
             stream.forEach(files::add);
         }
-        List<SSTableReader> readers = new ArrayList<>();
         for (Path file : files) {
             String name = file.getFileName().toString();
-            long sequence = Long.parseLong(
-                    name.substring(SSTABLE_PREFIX.length(), name.length() - SSTABLE_SUFFIX.length()));
-            readers.add(SSTableReader.open(file, sequence));
+            String digits = name.substring(SSTABLE_PREFIX.length(), name.length() - SSTABLE_SUFFIX.length());
+            // The engine writes a number here, in the digits of the computer's language,
+            // so a name such as sstable-copy.db cannot be one of its tables. Leave it
+            // alone rather than refuse to open.
+            long sequence;
+            try {
+                sequence = Long.parseLong(digits);
+            } catch (NumberFormatException notATable) {
+                continue;
+            }
+            // Added straight away, so a damaged table later on cannot leave this one open.
+            sstables.add(SSTableReader.open(file, sequence));
             nextSequence = Math.max(nextSequence, sequence + 1);
         }
-        readers.sort(Comparator.comparingLong(SSTableReader::sequence).reversed());
-        sstables.addAll(readers);
+        sstables.sort(Comparator.comparingLong(SSTableReader::sequence).reversed());
+    }
+
+    /** Closes whatever a failed open managed to open, then releases the lock. */
+    private void closeAfterFailedOpen(Throwable cause) {
+        for (SSTableReader table : sstables) {
+            try {
+                table.close();
+            } catch (Throwable e) {
+                cause.addSuppressed(e);
+            }
+        }
+        sstables.clear();
+        try {
+            releaseDirectoryLock();
+        } catch (Throwable e) {
+            cause.addSuppressed(e);
+        }
     }
 
     private void recoverFromWal() throws IOException {
