@@ -277,6 +277,13 @@ public final class LSMEngine implements KVStore {
     }
 
     private void loadSSTables() throws IOException {
+        // A table still being written when the process died. The WAL still holds its data.
+        try (DirectoryStream<Path> stream = Files.newDirectoryStream(
+                dir, SSTABLE_PREFIX + "*" + SSTABLE_SUFFIX + SSTableWriter.TEMP_SUFFIX)) {
+            for (Path leftover : stream) {
+                Files.deleteIfExists(leftover);
+            }
+        }
         List<Path> files = new ArrayList<>();
         try (DirectoryStream<Path> stream = Files.newDirectoryStream(dir, SSTABLE_PREFIX + "*" + SSTABLE_SUFFIX)) {
             stream.forEach(files::add);
