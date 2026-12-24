@@ -54,6 +54,7 @@ public final class EngineTest {
         flushAndCompactionLeaveNoTemporaryFile();
         failedTableWriteLeavesNoFile();
         damagedTableWithItsFinalNameStillFails();
+        flushWorksWhileTheThreadIsInterrupted();
     }
 
     private static void directoryLockRejectsSecondEngine() throws IOException {
@@ -546,8 +547,9 @@ public final class EngineTest {
             try (LSMEngine reopened = LSMEngine.open(dir)) {
                 assertArrayEquals("v".getBytes(StandardCharsets.UTF_8), reopened.get("k"),
                         "the WAL still holds the record");
+                // Checked while the store is open: close() writes a table with the same number.
+                assertTrue(!Files.exists(leftover), "the half-written table is removed on open");
             }
-            assertTrue(!Files.exists(leftover), "the half-written table is removed on open");
         } finally {
             deleteRecursively(dir);
         }
@@ -619,6 +621,23 @@ public final class EngineTest {
             }
             assertTrue(message != null && message.contains("magic"),
                     "a damaged table still gives an error: " + message);
+        } finally {
+            deleteRecursively(dir);
+        }
+    }
+
+    private static void flushWorksWhileTheThreadIsInterrupted() throws IOException {
+        Path dir = tempDir();
+        try (LSMEngine engine = LSMEngine.open(dir)) {
+            engine.put("k", "v".getBytes(StandardCharsets.UTF_8));
+            Thread.currentThread().interrupt();
+            try {
+                engine.flush();
+                assertTrue(Thread.currentThread().isInterrupted(), "the interrupt flag is set again after the flush");
+            } finally {
+                Thread.interrupted();
+            }
+            assertArrayEquals("v".getBytes(StandardCharsets.UTF_8), engine.get("k"), "the flushed record reads back");
         } finally {
             deleteRecursively(dir);
         }
