@@ -42,9 +42,15 @@ public final class WriteAheadLog implements Closeable {
 
     /** Append one mutation. A null value records a tombstone. */
     public void append(String key, byte[] value) throws IOException {
-        ByteArrayOutputStream payloadBuffer = new ByteArrayOutputStream();
-        DataOutputStream payload = new DataOutputStream(payloadBuffer);
         byte[] keyBytes = key.getBytes(StandardCharsets.UTF_8);
+        long payloadSize = 2L * Integer.BYTES + keyBytes.length + (value == null ? 0 : value.length);
+        if (payloadSize > MAX_SANE_RECORD_BYTES) {
+            throw new IllegalArgumentException("WAL payload exceeds the limit of "
+                    + MAX_SANE_RECORD_BYTES + " bytes");
+        }
+
+        ByteArrayOutputStream payloadBuffer = new ByteArrayOutputStream((int) payloadSize);
+        DataOutputStream payload = new DataOutputStream(payloadBuffer);
         payload.writeInt(keyBytes.length);
         payload.write(keyBytes);
         if (value == null) {

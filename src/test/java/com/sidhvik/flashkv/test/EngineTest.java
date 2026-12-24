@@ -34,6 +34,8 @@ public final class EngineTest {
         compactingCleanSingleTableLeavesItAlone();
         scanMergesAllLayers();
         directoryLockRejectsSecondEngine();
+        openRejectsInvalidConfigBeforeCreatingDirectory();
+        openAcceptsMinimumConfig();
         getRejectsNullKey();
         deleteRejectsNullKey();
         scanRejectsNullBounds();
@@ -43,6 +45,11 @@ public final class EngineTest {
         failedOpenReleasesTheLockAndEveryTable();
         failedOpenAfterTheTablesLoadReleasesEverything();
         tablesNamedInTheComputersDigitsStillLoad();
+        putRejectsInvalidUnicodeKey();
+        getRejectsInvalidUnicodeKey();
+        deleteRejectsInvalidUnicodeKey();
+        scanRejectsInvalidUnicodeBounds();
+        validSurrogatePairsWorkAcrossFlush();
         tableLeftHalfWrittenByACrashIsRemovedOnOpen();
         flushAndCompactionLeaveNoTemporaryFile();
         failedTableWriteLeavesNoFile();
@@ -672,12 +679,59 @@ public final class EngineTest {
         }
     }
 
+    private static void openRejectsInvalidConfigBeforeCreatingDirectory() throws IOException {
+        for (int value : new int[]{0, -1}) {
+            LSMEngine.Config config = new LSMEngine.Config();
+            config.memtableFlushBytes = value;
+            assertInvalidConfig(config, "memtableFlushBytes must be at least 1: " + value);
+
+            config = new LSMEngine.Config();
+            config.compactionThreshold = value;
+            assertInvalidConfig(config, "compactionThreshold must be at least 1: " + value);
+
+            config = new LSMEngine.Config();
+            config.cacheCapacity = value;
+            assertInvalidConfig(config, "cacheCapacity must be at least 1: " + value);
+        }
+        assertInvalidConfig(null, "config is null");
+    }
+
+    private static void assertInvalidConfig(LSMEngine.Config config, String expectedMessage) throws IOException {
+        Path parent = tempDir();
+        Path dir = parent.resolve("store");
+        try {
+            LSMEngine.open(dir, config).close();
+            throw new AssertionError("open should have rejected the config: " + expectedMessage);
+        } catch (IllegalArgumentException e) {
+            assertEquals(expectedMessage, e.getMessage(), "invalid config message");
+            assertTrue(Files.notExists(dir), "invalid config must not create the store directory");
+        } finally {
+            deleteRecursively(parent);
+        }
+    }
+
+    private static void openAcceptsMinimumConfig() throws IOException {
+        LSMEngine.Config config = new LSMEngine.Config();
+        config.memtableFlushBytes = 1;
+        config.compactionThreshold = 1;
+        config.cacheCapacity = 1;
+        Path dir = tempDir();
+        try (LSMEngine engine = LSMEngine.open(dir, config)) {
+            engine.put("a", value(1));
+            engine.put("b", value(2));
+            assertEquals(1L, tableCount(dir), "threshold 1 keeps a single table");
+            assertArrayEquals(value(1), engine.get("a"), "first value survives eviction and compaction");
+        } finally {
+            deleteRecursively(dir);
+        }
+    }
+
     private static void getRejectsNullKey() throws IOException {
         Path dir = tempDir();
         try (LSMEngine engine = LSMEngine.open(dir)) {
-            assertRejectsNullArg(() -> engine.get(null), "key", "get(null) on empty store");
+            assertRejectsIllegalArg(() -> engine.get(null), "key", "get(null) on empty store");
             engine.put("k", "v".getBytes(StandardCharsets.UTF_8));
-            assertRejectsNullArg(() -> engine.get(null), "key", "get(null) on non-empty store");
+            assertRejectsIllegalArg(() -> engine.get(null), "key", "get(null) on non-empty store");
         } finally {
             deleteRecursively(dir);
         }
@@ -686,9 +740,9 @@ public final class EngineTest {
     private static void deleteRejectsNullKey() throws IOException {
         Path dir = tempDir();
         try (LSMEngine engine = LSMEngine.open(dir)) {
-            assertRejectsNullArg(() -> engine.delete(null), "key", "delete(null) on empty store");
+            assertRejectsIllegalArg(() -> engine.delete(null), "key", "delete(null) on empty store");
             engine.put("k", "v".getBytes(StandardCharsets.UTF_8));
-            assertRejectsNullArg(() -> engine.delete(null), "key", "delete(null) on non-empty store");
+            assertRejectsIllegalArg(() -> engine.delete(null), "key", "delete(null) on non-empty store");
         } finally {
             deleteRecursively(dir);
         }
@@ -697,11 +751,144 @@ public final class EngineTest {
     private static void scanRejectsNullBounds() throws IOException {
         Path dir = tempDir();
         try (LSMEngine engine = LSMEngine.open(dir)) {
-            assertRejectsNullArg(() -> engine.scan(null, "z"), "from", "scan(null, z) on empty store");
-            assertRejectsNullArg(() -> engine.scan("a", null), "to", "scan(a, null) on empty store");
+            assertRejectsIllegalArg(() -> engine.scan(null, "z"), "from", "scan(null, z) on empty store");
+            assertRejectsIllegalArg(() -> engine.scan("a", null), "to", "scan(a, null) on empty store");
             engine.put("k", "v".getBytes(StandardCharsets.UTF_8));
-            assertRejectsNullArg(() -> engine.scan(null, "z"), "from", "scan(null, z) on non-empty store");
-            assertRejectsNullArg(() -> engine.scan("a", null), "to", "scan(a, null) on non-empty store");
+            assertRejectsIllegalArg(() -> engine.scan(null, "z"), "from", "scan(null, z) on non-empty store");
+            assertRejectsIllegalArg(() -> engine.scan("a", null), "to", "scan(a, null) on non-empty store");
+        } finally {
+            deleteRecursively(dir);
+        }
+    }
+
+    private static final String[] INVALID_UNICODE_KEYS = {
+            "\uD800",                 // lone high surrogate
+            "\uDC00",                 // lone low surrogate
+            "\uD800x",                // high surrogate followed by ASCII
+            "\uDE00\uD83D",           // reversed surrogate pair
+            "\uD83D\uDE00\uD800",     // valid emoji followed by lone high surrogate
+            "\uD800\uD83D\uDE00"      // lone high surrogate followed by valid emoji
+    };
+
+    private static void putRejectsInvalidUnicodeKey() throws IOException {
+        Path dir = tempDir();
+        Path walPath = dir.resolve("wal.log");
+        try {
+            LSMEngine engine = LSMEngine.open(dir);
+            long walBefore = Files.exists(walPath) ? Files.size(walPath) : 0L;
+            for (String bad : INVALID_UNICODE_KEYS) {
+                assertRejectsIllegalArg(() -> engine.put(bad, "v".getBytes(StandardCharsets.UTF_8)),
+                        "key", "put(invalid) on empty store");
+            }
+            long walAfter = Files.exists(walPath) ? Files.size(walPath) : 0L;
+            assertEquals(walBefore, walAfter, "rejected put must not append to WAL");
+            engine.closeAbruptly();
+
+            try (LSMEngine reopened = LSMEngine.open(dir)) {
+                assertNull(reopened.get("?"), "rejected surrogate must not appear as '?' after reopen");
+                assertEquals(0, reopened.scan("", "\uFFFF").size(),
+                        "store must stay empty after rejected puts");
+
+                reopened.put("k", "v".getBytes(StandardCharsets.UTF_8));
+                long walNonEmptyBefore = Files.exists(walPath) ? Files.size(walPath) : 0L;
+                for (String bad : INVALID_UNICODE_KEYS) {
+                    assertRejectsIllegalArg(() -> reopened.put(bad, "v".getBytes(StandardCharsets.UTF_8)),
+                            "key", "put(invalid) on non-empty store");
+                }
+                long walNonEmptyAfter = Files.exists(walPath) ? Files.size(walPath) : 0L;
+                assertEquals(walNonEmptyBefore, walNonEmptyAfter,
+                        "rejected put on non-empty store must not append to WAL");
+            }
+        } finally {
+            deleteRecursively(dir);
+        }
+    }
+
+    private static void getRejectsInvalidUnicodeKey() throws IOException {
+        Path dir = tempDir();
+        try (LSMEngine engine = LSMEngine.open(dir)) {
+            for (String bad : INVALID_UNICODE_KEYS) {
+                assertRejectsIllegalArg(() -> engine.get(bad), "key", "get(invalid) on empty store");
+            }
+            engine.put("k", "v".getBytes(StandardCharsets.UTF_8));
+            for (String bad : INVALID_UNICODE_KEYS) {
+                assertRejectsIllegalArg(() -> engine.get(bad), "key", "get(invalid) on non-empty store");
+            }
+        } finally {
+            deleteRecursively(dir);
+        }
+    }
+
+    private static void deleteRejectsInvalidUnicodeKey() throws IOException {
+        Path dir = tempDir();
+        Path walPath = dir.resolve("wal.log");
+        try (LSMEngine engine = LSMEngine.open(dir)) {
+            long walBefore = Files.exists(walPath) ? Files.size(walPath) : 0L;
+            for (String bad : INVALID_UNICODE_KEYS) {
+                assertRejectsIllegalArg(() -> engine.delete(bad), "key", "delete(invalid) on empty store");
+            }
+            long walAfter = Files.exists(walPath) ? Files.size(walPath) : 0L;
+            assertEquals(walBefore, walAfter, "rejected delete must not append to WAL");
+
+            engine.put("k", "v".getBytes(StandardCharsets.UTF_8));
+            long walNonEmptyBefore = Files.exists(walPath) ? Files.size(walPath) : 0L;
+            for (String bad : INVALID_UNICODE_KEYS) {
+                assertRejectsIllegalArg(() -> engine.delete(bad), "key", "delete(invalid) on non-empty store");
+            }
+            long walNonEmptyAfter = Files.exists(walPath) ? Files.size(walPath) : 0L;
+            assertEquals(walNonEmptyBefore, walNonEmptyAfter,
+                    "rejected delete on non-empty store must not append to WAL");
+        } finally {
+            deleteRecursively(dir);
+        }
+    }
+
+    private static void scanRejectsInvalidUnicodeBounds() throws IOException {
+        Path dir = tempDir();
+        try (LSMEngine engine = LSMEngine.open(dir)) {
+            for (String bad : INVALID_UNICODE_KEYS) {
+                assertRejectsIllegalArg(() -> engine.scan(bad, "z"), "from", "scan(invalid, z) on empty store");
+                assertRejectsIllegalArg(() -> engine.scan("a", bad), "to", "scan(a, invalid) on empty store");
+            }
+            engine.put("k", "v".getBytes(StandardCharsets.UTF_8));
+            for (String bad : INVALID_UNICODE_KEYS) {
+                assertRejectsIllegalArg(() -> engine.scan(bad, "z"), "from", "scan(invalid, z) on non-empty store");
+                assertRejectsIllegalArg(() -> engine.scan("a", bad), "to", "scan(a, invalid) on non-empty store");
+            }
+        } finally {
+            deleteRecursively(dir);
+        }
+    }
+
+    private static void validSurrogatePairsWorkAcrossFlush() throws IOException {
+        Path dir = tempDir();
+        String emoji = "\uD83D\uDE00";              // U+1F600 grinning face
+        String prefixed = "user:\uD83D\uDE80:end";  // U+1F680 rocket inside ASCII
+        byte[] emojiVal = "grin".getBytes(StandardCharsets.UTF_8);
+        byte[] prefixedVal = "rocket".getBytes(StandardCharsets.UTF_8);
+        try {
+            try (LSMEngine engine = LSMEngine.open(dir)) {
+                engine.put(emoji, emojiVal);
+                engine.put(prefixed, prefixedVal);
+                assertArrayEquals(emojiVal, engine.get(emoji), "emoji get before flush");
+                assertArrayEquals(prefixedVal, engine.get(prefixed), "prefixed emoji get before flush");
+                engine.flush();
+            }
+            try (LSMEngine reopened = LSMEngine.open(dir)) {
+                assertArrayEquals(emojiVal, reopened.get(emoji), "emoji survives flush and reopen");
+                assertArrayEquals(prefixedVal, reopened.get(prefixed), "prefixed emoji survives flush and reopen");
+
+                List<Entry> scanned = reopened.scan(emoji, emoji);
+                assertEquals(1, scanned.size(), "scan with valid surrogate-pair bounds finds emoji key");
+                assertTrue(emoji.equals(scanned.get(0).key()), "scanned key matches emoji");
+
+                reopened.delete(emoji);
+                reopened.flush();
+            }
+            try (LSMEngine reopened = LSMEngine.open(dir)) {
+                assertNull(reopened.get(emoji), "deleted emoji stays deleted after reopen");
+                assertArrayEquals(prefixedVal, reopened.get(prefixed), "other emoji key remains intact");
+            }
         } finally {
             deleteRecursively(dir);
         }
@@ -712,7 +899,7 @@ public final class EngineTest {
         void run() throws IOException;
     }
 
-    private static void assertRejectsNullArg(IOAction action, String argName, String context) throws IOException {
+    private static void assertRejectsIllegalArg(IOAction action, String argName, String context) throws IOException {
         try {
             action.run();
         } catch (IllegalArgumentException e) {

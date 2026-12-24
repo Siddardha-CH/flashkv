@@ -18,6 +18,7 @@ public final class WALTest {
 
     public static void run() throws IOException {
         appendAndReplay();
+        payloadSizeLimit();
         tornTailIsIgnored();
         rotateStartsFresh();
     }
@@ -45,6 +46,33 @@ public final class WALTest {
         assertTrue(replayed.containsKey("key-5") && replayed.get("key-5") == null,
                 "tombstone replayed as null value");
         Files.delete(path);
+    }
+
+    private static void payloadSizeLimit() throws IOException {
+        Path path = Files.createTempFile("flashkv-wal", ".log");
+        int limit = 64 * 1024 * 1024;
+        // The keys take two and three UTF-8 bytes, respectively.
+        byte[] value = new byte[limit - 2 * Integer.BYTES - 2];
+        try {
+            try (WriteAheadLog wal = new WriteAheadLog(path)) {
+                wal.append("é", value);
+                long before = Files.size(path);
+                try {
+                    wal.append("€", value);
+                    throw new AssertionError("accepted a payload one byte over the limit");
+                } catch (IllegalArgumentException e) {
+                    assertTrue(e.getMessage().contains(String.valueOf(limit)), "error names the limit");
+                }
+                assertEquals(before, Files.size(path), "rejected append writes nothing");
+                wal.append("later", new byte[]{1});
+            }
+
+            List<String> keys = new ArrayList<>();
+            WriteAheadLog.replay(path, (key, bytes) -> keys.add(key));
+            assertEquals(List.of("é", "later"), keys, "replay at the limit and after rejection");
+        } finally {
+            Files.deleteIfExists(path);
+        }
     }
 
     private static void tornTailIsIgnored() throws IOException {
