@@ -8,6 +8,7 @@ import java.io.DataOutputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
+import java.nio.channels.ClosedByInterruptException;
 import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -82,10 +83,19 @@ public final class SSTableWriter {
             return;
         }
         // A FileChannel throws ClosedByInterruptException while the thread's interrupt flag is
-        // set (for example after shutdownNow()). Clear the flag for the sync and set it again after.
-        boolean interrupted = Thread.interrupted();
-        try (FileChannel channel = FileChannel.open(dir, StandardOpenOption.READ)) {
-            channel.force(true);
+        // set (for example after shutdownNow()), and also when the interrupt arrives during force.
+        // Clear the flag and try again until the sync is done, then set the flag again.
+        boolean interrupted = false;
+        try {
+            while (true) {
+                interrupted |= Thread.interrupted();
+                try (FileChannel channel = FileChannel.open(dir, StandardOpenOption.READ)) {
+                    channel.force(true);
+                    return;
+                } catch (ClosedByInterruptException e) {
+                    interrupted = true;
+                }
+            }
         } finally {
             if (interrupted) {
                 Thread.currentThread().interrupt();
