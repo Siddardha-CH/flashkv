@@ -291,7 +291,8 @@ public final class LSMEngine implements KVStore {
     }
 
     private void loadSSTables() throws IOException {
-        // A table still being written when the process died. The WAL still holds its data.
+        // A table still being written when the process died. Nothing is lost: for a flush the
+        // WAL still holds its data, and for a compaction the older tables still do.
         try (DirectoryStream<Path> stream = Files.newDirectoryStream(
                 dir, SSTABLE_PREFIX + "*" + SSTABLE_SUFFIX + SSTableWriter.TEMP_SUFFIX)) {
             for (Path leftover : stream) {
