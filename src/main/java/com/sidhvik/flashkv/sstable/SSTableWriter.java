@@ -61,7 +61,19 @@ public final class SSTableWriter {
             }
             throw e;
         }
-        syncDirectory(file.toAbsolutePath().getParent());
+        try {
+            syncDirectory(file.toAbsolutePath().getParent());
+        } catch (Throwable e) {
+            // The table has its final name, but the caller will not record it, so a later open
+            // would load it next to data that has moved on. Remove it: the WAL or the older
+            // tables still hold everything in it.
+            try {
+                Files.deleteIfExists(file);
+            } catch (IOException deleteFailure) {
+                e.addSuppressed(deleteFailure);
+            }
+            throw e;
+        }
     }
 
     /** Makes the rename itself durable. Windows cannot open a folder for this, so it is skipped there. */
@@ -69,8 +81,15 @@ public final class SSTableWriter {
         if (dir == null || System.getProperty("os.name", "").startsWith("Windows")) {
             return;
         }
+        // A FileChannel throws ClosedByInterruptException while the thread's interrupt flag is
+        // set (for example after shutdownNow()). Clear the flag for the sync and set it again after.
+        boolean interrupted = Thread.interrupted();
         try (FileChannel channel = FileChannel.open(dir, StandardOpenOption.READ)) {
             channel.force(true);
+        } finally {
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
         }
     }
 
